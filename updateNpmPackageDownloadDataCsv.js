@@ -2,16 +2,122 @@ import npm from "npm-stats-api";
 import fs from "fs";
 import { color } from "./tools/color.js";
 
-const main = () => {
-    const [, , packageName, start, end, outputOrUpdateFile] = process.argv;
-    let dates = [];
-    try {
-        dates = getDateInterval(start, end)
-    } catch {
-        return
+const DEFAULT_DELAY_MS = 200;
+const DEFAULT_MAX_RETRIES = 5;
+const DEFAULT_RETRY_DELAY_MS = 500;
+const DAYS_TO_WAIT = 5;
+const REDOWNLOAD_WINDOW_DAYS = 30;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const parseCliArgs = (argv) => {
+    const rawArgs = argv.slice(2);
+    const consumedIndices = new Set();
+    let intervalRaw = undefined;
+    let refresh = false;
+    let logRetry = false;
+
+    for (let i = 0; i < rawArgs.length; i += 1) {
+        const arg = rawArgs[i];
+        if (arg === "--refresh") {
+            refresh = true;
+            consumedIndices.add(i);
+        } else if (arg === "--log-retry") {
+            logRetry = true;
+            consumedIndices.add(i);
+        } else if (arg === "--interval" && rawArgs[i + 1] !== undefined) {
+            intervalRaw = rawArgs[i + 1];
+            consumedIndices.add(i);
+            consumedIndices.add(i + 1);
+            i += 1;
+        } else if (arg.startsWith("--interval=")) {
+            intervalRaw = arg.slice("--interval=".length);
+            consumedIndices.add(i);
+        }
     }
 
-    fetchNpmPkgDownloadDataOfIntervalToCsv(dates, packageName, outputOrUpdateFile)
+    const positional = rawArgs.filter((_, index) => !consumedIndices.has(index));
+    const [packageName, start, end, outputOrUpdateFile] = positional;
+
+    return {
+        packageName,
+        start,
+        end,
+        outputOrUpdateFile,
+        delayMs: parseDurationToMs(intervalRaw),
+        refresh,
+        logRetry
+    };
+};
+
+const parseDurationToMs = (raw) => {
+    if (raw === undefined || raw === null) {
+        return DEFAULT_DELAY_MS;
+    }
+    const normalized = String(raw).trim().toLowerCase();
+    const match = normalized.match(/^(\d+(?:\.\d+)?)(ms|s)?$/);
+    if (!match) {
+        return DEFAULT_DELAY_MS;
+    }
+    const amount = Number(match[1]);
+    if (!Number.isFinite(amount) || amount < 0) {
+        return DEFAULT_DELAY_MS;
+    }
+    const unit = match[2] || "ms";
+    return Math.round(unit === "s" ? amount * 1000 : amount);
+};
+
+const isRetryableError = (error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.includes("1015") || message.includes("is not valid JSON");
+};
+
+const fetchWithRetry = async (
+    logRetry,
+    fn,
+    maxRetries = DEFAULT_MAX_RETRIES,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+) => {
+    let attempt = 0;
+
+    while (true) {
+        try {
+            return await fn();
+        } catch (error) {
+            attempt += 1;
+            if (!isRetryableError(error) || attempt > maxRetries) {
+                throw error;
+            }
+            const backoffMs = retryDelayMs * attempt;
+            logRetry && color.log(
+                "yellow",
+                `Retry ${attempt}/${maxRetries} after ${backoffMs}ms\n`
+            );
+            await sleep(backoffMs);
+        }
+    }
+};
+
+const main = async () => {
+    const { packageName, start, end, outputOrUpdateFile, delayMs, refresh, logRetry } = parseCliArgs(
+        process.argv
+    );
+
+    let dates = [];
+    try {
+        dates = getDateInterval(start, end);
+    } catch {
+        return;
+    }
+
+    await fetchNpmPkgDownloadDataOfIntervalToCsv(
+        dates,
+        packageName,
+        outputOrUpdateFile,
+        delayMs,
+        refresh,
+        logRetry
+    );
 };
 
 const getDateInterval = (startDate, endDate) => {
@@ -21,53 +127,71 @@ const getDateInterval = (startDate, endDate) => {
 
     try {
         current = new Date(startDate);
-        end = new Date(endDate)
+        end = new Date(endDate);
     } catch {
-        console.error("ERROR: start and end dates must be in format YYYY-MM-DD.")
+        console.error("ERROR: start and end dates must be in format YYYY-MM-DD.");
     }
 
     if (current > end) {
-        [current, end] = [end, current]
+        [current, end] = [end, current];
     }
 
-    const daysToWait = 5;
     const waitTime = new Date();
-    waitTime.setDate(waitTime.getDate() - daysToWait);
+    waitTime.setDate(waitTime.getDate() - DAYS_TO_WAIT);
 
     if (end > waitTime) {
         end = waitTime;
-        color.log("default", `--> End date changed to ${daysToWait} days ago `);
+        color.log("default", `--> End date changed to ${DAYS_TO_WAIT} days ago `);
         console.log("to avoid data loss!\n");
     }
 
     while (current <= end) {
         dates.push(new Date(current));
-        current.setDate(current.getDate() + 1)
+        current.setDate(current.getDate() + 1);
     }
 
-    return dates
+    return dates;
 };
 
-const fetchNpmPkgDownloadDataOfIntervalToCsv = async (dates, packageName, outputOrUpdateFile) => {
+const fetchNpmPkgDownloadDataOfIntervalToCsv = async (
+    dates,
+    packageName,
+    outputOrUpdateFile,
+    delayMs = DEFAULT_DELAY_MS,
+    refresh = false,
+    logRetry = false,
+) => {
     let existingCsvData = [];
 
     if (fs.existsSync(outputOrUpdateFile)) {
-        const existingCsvContent = fs.readFileSync(outputOrUpdateFile, 'utf8');
-        existingCsvData = parseCsv(existingCsvContent)
+        const existingCsvContent = fs.readFileSync(outputOrUpdateFile, "utf8");
+        existingCsvData = parseCsv(existingCsvContent);
     }
 
-    const reDownloadPeriod = getDatesForLastNDays(30).map(date => getYMDFromDate(date));
+    const blockedRecentDates = new Set(
+        getDatesForLastNDays(DAYS_TO_WAIT).map((date) => getYMDFromDate(date))
+    );
+    const reDownloadPeriod = new Set(
+        getDatesForLastNDays(REDOWNLOAD_WINDOW_DAYS).map((date) => getYMDFromDate(date))
+    );
 
-    existingCsvData = existingCsvData.filter((row) => {
-        const rowDate = row.date;
-        return !reDownloadPeriod.includes(rowDate)
-    });
+    if (refresh) {
+        const targetDates = new Set(dates.map((date) => getYMDFromDate(date)));
+        existingCsvData = existingCsvData.filter((row) => !targetDates.has(row.date));
+    } else {
+        existingCsvData = existingCsvData.filter((row) => !reDownloadPeriod.has(row.date));
+    }
 
     for (const d of dates) {
         const date = getYMDFromDate(d);
+        if (blockedRecentDates.has(date)) {
+            continue;
+        }
         if (!existingCsvData.some((row) => row.date === date)) {
             try {
-                const packageDataOfADay = await npmStats(packageName, date, date);
+                const packageDataOfADay = await fetchWithRetry(logRetry, () =>
+                    npmStats(packageName, date, date)
+                );
                 existingCsvData.push({
                     date: date,
                     downloads: packageDataOfADay.body.downloads
@@ -75,18 +199,25 @@ const fetchNpmPkgDownloadDataOfIntervalToCsv = async (dates, packageName, output
                 color.log("dim", "Downloads in ");
                 color.log("default", date);
                 color.log("dim", ": ");
-                color.log("brightYellow",
-                    `${formatNumber(packageDataOfADay.body.downloads, true)}\n`);
+                color.log(
+                    "brightYellow",
+                    `${formatNumber(packageDataOfADay.body.downloads, true)}\n`
+                );
             } catch (error) {
-                console.error(error)
+                console.error(error);
+            }
+            if (delayMs > 0) {
+                await sleep(delayMs);
             }
         }
     }
 
     existingCsvData.sort((a, b) => new Date(a.date) - new Date(b.date));
 
-    const totalDownloads = existingCsvData.reduce(((total, e) =>
-        total + parseInt(e.downloads)), 0);
+    const totalDownloads = existingCsvData.reduce(
+        (total, e) => total + parseInt(e.downloads),
+        0
+    );
 
     color.log("default", "\nPackage ");
     color.log("brightCyan", `${packageName}\n`);
@@ -100,8 +231,8 @@ const fetchNpmPkgDownloadDataOfIntervalToCsv = async (dates, packageName, output
 
     const csvContent = `date, downloads\n${existingCsvData
         .map((row) => `${row.date}, ${row.downloads}`)
-        .join('\n')}`;
-    fs.writeFileSync(outputOrUpdateFile, csvContent)
+        .join("\n")}`;
+    fs.writeFileSync(outputOrUpdateFile, csvContent);
 };
 
 const getDatesForLastNDays = (n) => {
@@ -110,35 +241,35 @@ const getDatesForLastNDays = (n) => {
     for (let i = n - 1; i >= 0; i--) {
         const day = new Date(today);
         day.setDate(today.getDate() - i);
-        dates.push(day)
+        dates.push(day);
     }
-    return dates
+    return dates;
 };
 
 const getYMDFromDate = (date) => {
-    return date.toISOString().substring(0, 10)
+    return date.toISOString().substring(0, 10);
 };
 
 const parseCsv = (csvContent) => {
-    const lines = csvContent.trim().split('\n');
-    const headers = lines.shift().split(',');
+    const lines = csvContent.trim().split("\n");
+    const headers = lines.shift().split(",");
 
-    return lines.map(line => {
-        const values = line.split(',');
+    return lines.map((line) => {
+        const values = line.split(",");
         return headers.reduce((obj, header, index) => {
             obj[header.trim()] = values[index].trim();
-            return obj
+            return obj;
         }, {});
     });
 };
 
 const npmStats = async (packageName, start, end) => {
-    return await npm.stat(packageName, start, end)
+    return await npm.stat(packageName, start, end);
 };
 
 function formatNumber(number, useComma = false) {
-    const locale = useComma ? 'en-US' : 'de-DE'; // 'en-US' for commas, 'de-DE' for dots
+    const locale = useComma ? "en-US" : "de-DE";
     return new Intl.NumberFormat(locale).format(number);
 }
 
-main()
+main();
