@@ -8,7 +8,35 @@ const DEFAULT_RETRY_DELAY_MS = 500;
 const DAYS_TO_WAIT = 5;
 const REDOWNLOAD_WINDOW_DAYS = 30;
 
+let isShuttingDown = false;
+let latestCsvData = null;
+let latestOutputFile = null;
+let latestFailedDownloads = 0;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const saveCsvData = (filePath, rows) => {
+    if (!filePath || !Array.isArray(rows)) {
+        return;
+    }
+    const sorted = [...rows].sort((a, b) => new Date(a.date) - new Date(b.date));
+    const csvContent = `date, downloads\n${sorted
+        .map((row) => `${row.date}, ${row.downloads}`)
+        .join("\n")}`;
+    fs.writeFileSync(filePath, csvContent);
+};
+
+process.on("SIGINT", () => {
+    if (isShuttingDown) {
+        return;
+    }
+    isShuttingDown = true;
+    color.log("brightYellow", "\nInterrompido pelo usuário. Salvando dados parciais...\n");
+    saveCsvData(latestOutputFile, latestCsvData);
+    color.log("red", "\tTotal failed downloads: ");
+    color.log("green", `\t${formatNumber(latestFailedDownloads, true)}\n`);
+    process.exit(130);
+});
 
 const parseCliArgs = (argv) => {
     const rawArgs = argv.slice(2);
@@ -162,6 +190,8 @@ const fetchNpmPkgDownloadDataOfIntervalToCsv = async (
     logRetry = false,
 ) => {
     let existingCsvData = [];
+    let failedDownloads = 0;
+    latestFailedDownloads = 0;
 
     if (fs.existsSync(outputOrUpdateFile)) {
         const existingCsvContent = fs.readFileSync(outputOrUpdateFile, "utf8");
@@ -182,7 +212,13 @@ const fetchNpmPkgDownloadDataOfIntervalToCsv = async (
         existingCsvData = existingCsvData.filter((row) => !reDownloadPeriod.has(row.date));
     }
 
+    latestOutputFile = outputOrUpdateFile;
+    latestCsvData = existingCsvData;
+
     for (const d of dates) {
+        if (isShuttingDown) {
+            break;
+        }
         const date = getYMDFromDate(d);
         if (blockedRecentDates.has(date)) {
             continue;
@@ -204,9 +240,11 @@ const fetchNpmPkgDownloadDataOfIntervalToCsv = async (
                     `${formatNumber(packageDataOfADay.body.downloads, true)}\n`
                 );
             } catch (error) {
+                failedDownloads += 1;
+                latestFailedDownloads = failedDownloads;
                 console.error(error);
             }
-            if (delayMs > 0) {
+            if (delayMs > 0 && !isShuttingDown) {
                 await sleep(delayMs);
             }
         }
@@ -221,18 +259,17 @@ const fetchNpmPkgDownloadDataOfIntervalToCsv = async (
 
     color.log("default", "\nPackage ");
     color.log("brightCyan", `${packageName}\n`);
-    color.log("default", "\tTotal Downloads: ");
-    color.log("brightGreen", `\t${formatNumber(totalDownloads, true)}\n`);
+    color.log("default", "\tTotal downloads: ");
+    color.log("brightGreen", `\t\t${formatNumber(totalDownloads, true)}\n`);
+    color.log("red", "\tTotal failed downloads: ");
+    color.log("default", `\t${formatNumber(failedDownloads, true)}\n`);
     color.log("dim", "\t(from ");
     color.log("cyan", getYMDFromDate(dates.at(0)));
     color.log("dim", " to ");
     color.log("cyan", getYMDFromDate(dates.at(-1)));
     color.log("dim", ")\n");
 
-    const csvContent = `date, downloads\n${existingCsvData
-        .map((row) => `${row.date}, ${row.downloads}`)
-        .join("\n")}`;
-    fs.writeFileSync(outputOrUpdateFile, csvContent);
+    saveCsvData(outputOrUpdateFile, existingCsvData);
 };
 
 const getDatesForLastNDays = (n) => {
